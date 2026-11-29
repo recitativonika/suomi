@@ -1,0 +1,147 @@
+name: Tori
+
+on:
+  schedule:
+    - cron: '0 0,12 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-tori-main:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Decrypt Files
+        env:
+          SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        run: |
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.txt tori.txt.gpg
+
+      - name: Run Script (Main)
+        env:
+          TORI_DISCORD_WEBHOOK: ${{ secrets.TORI_DISCORD_WEBHOOK }}
+          JOB_TYPE: main
+        run: |
+          python tori.py > /dev/null 2>&1
+
+      - name: Cleanup Secrets and Logs
+        if: always()
+        run: |
+          rm -f tori.py tori.txt
+          echo "Cleanup completed successfully."
+
+  prepare-secondary:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Decrypt & Generate Matrix chunks
+        id: set-matrix
+        env:
+          SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        run: |
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
+          
+          sed -i '/^$/d' torisec.txt || true
+          LINES=$(awk 'NF' torisec.txt | wc -l)
+          
+          echo "Found $LINES wallets in torisec.txt"
+          
+          if [ "$LINES" -eq 0 ]; then
+            echo "matrix={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
+          else
+            CHUNKS=$(awk -v lines=$LINES 'BEGIN { printf "[" ; for(i=0; i<lines; i+=5) { printf "%d%s", i/5, (i+5<lines ? "," : "") } printf "]" }')
+            echo "matrix={\"chunk\":$CHUNKS}" >> "$GITHUB_OUTPUT"
+          fi
+
+  run-tori-secondary:
+    needs: prepare-secondary
+    if: ${{ needs.prepare-secondary.outputs.matrix != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Decrypt Files & Extract 5 Wallets
+        env:
+          SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+          CHUNK: ${{ matrix.chunk }}
+        run: |
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
+          
+          sed -i '/^$/d' torisec.txt || true
+          
+          TOTAL=$(awk 'NF' torisec.txt | wc -l)
+          echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
+          
+          START=$((CHUNK * 5 + 1))
+          END=$((START + 4))
+          
+          sed -n "${START},${END}p" torisec.txt > tori.txt
+          echo "START_INDEX=$START" >> $GITHUB_ENV
+
+      - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+        env:
+          TORI_DISCORD_WEBHOOK: ${{ secrets.TORI_DISCORD_WEBHOOK }}
+          JOB_TYPE: secondary
+        run: |
+          python tori.py > /dev/null 2>&1
+
+      - name: Cleanup Secrets and Logs
+        if: always()
+        run: |
+          rm -f tori.py tori.txt torisec.txt
+          echo "Cleanup completed successfully."
+
+  notify-completion:
+    needs: [run-tori-main, run-tori-secondary]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Final Webhook
+        env:
+          TORI_DISCORD_WEBHOOK: ${{ secrets.TORI_DISCORD_WEBHOOK }}
+        run: |
+          if [ -z "$TORI_DISCORD_WEBHOOK" ]; then
+            exit 0
+          fi
+          
+          LOCAL_TIME=$(TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S')
+          
+          PAYLOAD=$(cat <<EOF
+          {
+            "content": "--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: $LOCAL_TIME (UTC+7)\n--------------------------------------------------"
+          }
+          EOF
+          )
+          
+          curl -s -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$TORI_DISCORD_WEBHOOK"
