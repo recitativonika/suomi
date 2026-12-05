@@ -51,24 +51,28 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y gnupg jq zip unzip
 
-      - env:
+      - name: Decrypt Config
+        env:
           PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
         run: |
           cd config
           if [ -f "as.zip.gpg" ]; then
-            gpg --batch --yes --passphrase "$PASSPHRASE" --decrypt --output as.zip as.zip.gpg || true
+            gpg --batch --yes --passphrase "$PASSPHRASE" --decrypt --output as.zip as.zip.gpg
             if [ -f "as.zip" ]; then
-              unzip -o as.zip || true
+              unzip -o as.zip
               rm as.zip
             fi
           fi
+          echo "=== Isi folder config setelah decrypt ==="
+          ls -la
 
-      - env:
+      - name: Run ASF (Debug Console + Live Log)
+        env:
           WEBHOOK_URL: ${{ secrets.ASF_WEBHOOK_DISCORD }}
         run: |
           touch asf_log.txt
           START_TIME=$(TZ='Asia/Jakarta' date +'(%d/%m/%Y) %I:%M %p GMT+7')
-          jq -n --arg content "🚀 **AFARM Started** at $START_TIME" '{content: $content}' > start_payload.json
+          jq -n --arg content "🚀 **AFARM Started (DEBUG)** at $START_TIME" '{content: $content}' > start_payload.json
           curl -s -H "Content-Type: application/json" -X POST -d @start_payload.json "$WEBHOOK_URL" > /dev/null || true
           rm -f start_payload.json
 
@@ -101,15 +105,28 @@ jobs:
               -v ${{ github.workspace }}/config:/app/config \
               -v ${{ github.workspace }}/plugins:/app/plugins \
               justarchi/archisteamfarm:latest \
-              --no-ui --headless --no-restart 2>&1 | \
-              grep --line-buffered -vE "═|█|╔|╚|║|====|Pulling from|Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Digest:|Status: Downloaded" | \
-              grep --line-buffered -v "|ASFEnhance|插件作者|爱发电|未加载外部模块|" > asf_log.txt || true
+              --no-ui --headless --no-restart 2>&1 | tee asf_log.txt || true
 
-          kill $LOGGER_PID || true
+          kill $LOGGER_PID 2>/dev/null || true
+
+          if [ -s asf_log.txt ]; then
+            tail -n 30 asf_log.txt > final_chunk.txt
+            split -C 1800 final_chunk.txt final_part_ 2>/dev/null || true
+            for part in final_part_*; do
+              if [ -s "$part" ]; then
+                jq -Rs --arg prefix "⚠️ **Final Output / Crash Log**" '{content: ($prefix + "\n```text\n" + . + "\n```")}' "$part" > payload.json
+                curl -s -H "Content-Type: application/json" -X POST -d @payload.json "$WEBHOOK_URL" > /dev/null || true
+                sleep 2
+              fi
+            done
+            rm -f final_part_* final_chunk.txt payload.json
+          fi
+
           jq -n --arg content "✅ **AFARM Finished for this session.**" '{content: $content}' > end_payload.json
           curl -s -H "Content-Type: application/json" -X POST -d @end_payload.json "$WEBHOOK_URL" > /dev/null || true
 
-      - if: always()
+      - name: Re-encrypt Config
+        if: always()
         env:
           PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
         run: |
