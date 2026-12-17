@@ -14,11 +14,13 @@ jobs:
 
       - name: Check Repository File Update
         run: |
-          mkdir -p config /tmp/repo_backup
-          if [ -f "config/as.zip.gpg" ]; then
-            git hash-object config/as.zip.gpg > /tmp/current_repo_hash.txt
-            cp config/as.zip.gpg /tmp/repo_backup/as.zip.gpg
-          fi
+          mkdir -p config /tmp/repo_backup /tmp/repo_hashes
+          shopt -s nullglob
+          for f in config/*.zip.gpg; do
+            base=$(basename "$f")
+            git hash-object "$f" > "/tmp/repo_hashes/${base}.hash"
+            cp "$f" "/tmp/repo_backup/$base"
+          done
 
       - id: cache-restore
         uses: actions/cache/restore@v4
@@ -28,26 +30,37 @@ jobs:
           restore-keys: |
             asf-state-
 
-      - name: Smart Cache Override
+      - name: Smart Per-File Cache Sync
         run: |
-          if [ -f "/tmp/current_repo_hash.txt" ]; then
-            REPO_HASH=$(cat /tmp/current_repo_hash.txt)
-            CACHED_HASH=""
-            if [ -f "config/repo_hash.txt" ]; then
-              CACHED_HASH=$(cat config/repo_hash.txt)
-            fi
-            
-            if [ "$REPO_HASH" != "$CACHED_HASH" ]; then
-              echo "🚀 NEW as.zip.gpg detected in repository! Overriding cache."
-              rm -rf config/*
-              cp /tmp/repo_backup/as.zip.gpg config/as.zip.gpg
-              echo "$REPO_HASH" > config/repo_hash.txt
-            else
-              echo "♻️ No update from repository. Resuming progress from cache."
-            fi
-          fi
+          mkdir -p config/.repo_hashes
+          shopt -s nullglob
 
-      - run: mkdir -p config plugins
+          for f in config/*.zip.gpg; do
+            base=$(basename "$f")
+            if [ ! -f "/tmp/repo_backup/$base" ]; then
+              echo "🗑️ $base removed from repo, removing from cache."
+              rm -f "$f" "config/.repo_hashes/${base}.hash"
+            fi
+          done
+
+          for hashfile in /tmp/repo_hashes/*.hash; do
+            base=$(basename "$hashfile" .hash)
+            REPO_HASH=$(cat "$hashfile")
+            CACHED_HASH=""
+            if [ -f "config/.repo_hashes/${base}.hash" ]; then
+              CACHED_HASH=$(cat "config/.repo_hashes/${base}.hash")
+            fi
+
+            if [ "$REPO_HASH" != "$CACHED_HASH" ] \vert{}\vert{} [ ! -f "config/$base" ]; then
+              echo "🚀 New or updated $base detected! Overriding cache for this file only."
+              cp "/tmp/repo_backup/$base" "config/$base"
+              echo "$REPO_HASH" > "config/.repo_hashes/${base}.hash"
+            else
+              echo "♻️ $base unchanged. Resuming progress from cache."
+            fi
+          done
+
+      - run: mkdir -p config plugins /tmp/zip_lists
 
       - run: sudo apt-get update && sudo apt-get install -y gnupg jq zip unzip
 
@@ -55,13 +68,17 @@ jobs:
           PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
         run: |
           cd config
-          if [ -f "as.zip.gpg" ]; then
-            gpg --batch --yes --passphrase "$PASSPHRASE" --decrypt --output as.zip as.zip.gpg || true
-            if [ -f "as.zip" ]; then
-              unzip -o as.zip || true
-              rm as.zip
+          shopt -s nullglob
+          for f in *.zip.gpg; do
+            name=$(basename "$f" .gpg)
+            base=$(basename "$f" .zip.gpg)
+            gpg --batch --yes --passphrase "$PASSPHRASE" --decrypt --output "$name" "$f" || true
+            if [ -f "$name" ]; then
+              zipinfo -1 "$name" > "/tmp/zip_lists/${base}.list" || true
+              unzip -o "$name" || true
+              rm "$name"
             fi
-          fi
+          done
 
       - env:
           WEBHOOK_URL: ${{ secrets.ASF_WEBHOOK_DISCORD }}
@@ -114,23 +131,4 @@ jobs:
           PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
         run: |
           sudo chown -R $(whoami):$(whoami) config
-          sudo chmod -R 777 config
-          
-          cd config
-          shopt -s extglob nullglob
-          files=(!(as.zip.gpg|repo_hash.txt))
-          
-          if [ ${#files[@]} -gt 0 ]; then
-            zip -r as.zip "${files[@]}"
-            if [ -f "as.zip" ]; then
-              gpg --batch --yes --symmetric --cipher-algo AES256 --passphrase "$PASSPHRASE" --output as.zip.gpg as.zip || true
-              rm as.zip
-            fi
-            rm -rf "${files[@]}"
-          fi
-
-      - uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: config
-          key: asf-state-${{ github.run_id }}
+          sudo chmod -
