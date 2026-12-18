@@ -28,6 +28,7 @@ jobs:
         DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
         JOB_TYPE: main
         BOT_LABEL: Main VM
+        RESULT_FILE: result_main.txt
       run: |
         for i in 1 2 3; do
           python3 upshift.py > /dev/null 2>&1 && break
@@ -36,15 +37,25 @@ jobs:
           fi
         done
 
+    - name: Upload Main Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-main
+        path: result_main.txt
+        if-no-files-found: ignore
+
     - name: Cleanup Secrets and Logs
       if: always()
-      run: rm -f upshift.py upshift.txt
+      run: rm -f upshift.py upshift.txt result_main.txt
 
   prepare-secondary:
     runs-on: ubuntu-latest
     outputs:
       matrix1: ${{ steps.set-matrix.outputs.matrix1 }}
       matrix2: ${{ steps.set-matrix.outputs.matrix2 }}
+      matrix3: ${{ steps.set-matrix.outputs.matrix3 }}
+      matrix4: ${{ steps.set-matrix.outputs.matrix4 }}
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
@@ -58,21 +69,24 @@ jobs:
         sed -i '/^$/d' upshiftsec.txt || true
         LINES=$(awk 'NF' upshiftsec.txt | wc -l)
         TOTAL_CHUNKS=$(( (LINES + 4) / 5 ))
-        if [ "$TOTAL_CHUNKS" -eq 0 ]; then
-          echo "matrix1={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
-          echo "matrix2={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
-        else
-          M1_END=$(( TOTAL_CHUNKS < 256 ? TOTAL_CHUNKS - 1 : 255 ))
-          CHUNKS1=$(seq -s, 0 $M1_END)
-          echo "matrix1={\"chunk\":[$CHUNKS1]}" >> "$GITHUB_OUTPUT"
-          if [ "$TOTAL_CHUNKS" -gt 256 ]; then
-            M2_END=$(( TOTAL_CHUNKS < 512 ? TOTAL_CHUNKS - 1 : 511 ))
-            CHUNKS2=$(seq -s, 256 $M2_END)
-            echo "matrix2={\"chunk\":[$CHUNKS2]}" >> "$GITHUB_OUTPUT"
+
+        make_matrix() {
+          local start=$1
+          local end=$2
+          local name=$3
+          if [ "$TOTAL_CHUNKS" -gt "$start" ]; then
+            local max=$(( TOTAL_CHUNKS - 1 < end ? TOTAL_CHUNKS - 1 : end ))
+            local chunks=$(seq -s, "$start" "$max")
+            echo "$name={\"chunk\":[$chunks]}" >> "$GITHUB_OUTPUT"
           else
-            echo "matrix2={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
+            echo "$name={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
           fi
-        fi
+        }
+
+        make_matrix 0 255 matrix1
+        make_matrix 256 511 matrix2
+        make_matrix 512 767 matrix3
+        make_matrix 768 1023 matrix4
 
   run-upshift-secondary-1:
     needs: prepare-secondary
@@ -110,6 +124,7 @@ jobs:
         DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
         JOB_TYPE: secondary
         BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
       run: |
         SUCCESS=0
         for i in 1 2 3; do
@@ -125,9 +140,17 @@ jobs:
           exit 0
         fi
 
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
     - name: Cleanup Secrets and Logs
       if: always()
-      run: rm -f upshift.py upshift.txt upshiftsec.txt
+      run: rm -f upshift.py upshift.txt upshiftsec.txt result_chunk_${{ matrix.chunk }}.txt
 
   run-upshift-secondary-2:
     needs: [prepare-secondary, run-upshift-secondary-1]
@@ -165,6 +188,7 @@ jobs:
         DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
         JOB_TYPE: secondary
         BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
       run: |
         SUCCESS=0
         for i in 1 2 3; do
@@ -180,27 +204,213 @@ jobs:
           exit 0
         fi
 
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
     - name: Cleanup Secrets and Logs
       if: always()
-      run: rm -f upshift.py upshift.txt upshiftsec.txt
+      run: rm -f upshift.py upshift.txt upshiftsec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  run-upshift-secondary-3:
+    needs: [prepare-secondary, run-upshift-secondary-2]
+    if: ${{ always() && !cancelled() && needs.prepare-secondary.outputs.matrix3 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix3) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshift.py upshift.py.gpg
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshiftsec.txt upshiftsec.txt.gpg
+        sed -i '/^$/d' upshiftsec.txt || true
+        TOTAL=$(awk 'NF' upshiftsec.txt | wc -l)
+        echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" upshiftsec.txt > upshift.txt
+        echo "START_INDEX=$START" >> $GITHUB_ENV
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        WEBHOOK_UPSHIFT: ${{ secrets.WEBHOOK_UPSHIFT }}
+        DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 upshift.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f upshift.py upshift.txt upshiftsec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  run-upshift-secondary-4:
+    needs: [prepare-secondary, run-upshift-secondary-3]
+    if: ${{ always() && !cancelled() && needs.prepare-secondary.outputs.matrix4 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix4) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshift.py upshift.py.gpg
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshiftsec.txt upshiftsec.txt.gpg
+        sed -i '/^$/d' upshiftsec.txt || true
+        TOTAL=$(awk 'NF' upshiftsec.txt | wc -l)
+        echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" upshiftsec.txt > upshift.txt
+        echo "START_INDEX=$START" >> $GITHUB_ENV
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        WEBHOOK_UPSHIFT: ${{ secrets.WEBHOOK_UPSHIFT }}
+        DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 upshift.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f upshift.py upshift.txt upshiftsec.txt result_chunk_${{ matrix.chunk }}.txt
 
   notify-completion:
-    needs: [run-upshift-main, run-upshift-secondary-1, run-upshift-secondary-2]
+    needs: [run-upshift-main, run-upshift-secondary-1, run-upshift-secondary-2, run-upshift-secondary-3, run-upshift-secondary-4]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
-    - name: Send Final Discord Message
+    - name: Download All Logs
+      uses: actions/download-artifact@v4
+      with:
+        path: all_logs
+
+    - name: Sort and Send Logs to Discord
       env:
         DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
       run: |
-        if [ -z "$DISCORD_UPSHIFTY" ]; then
-          exit 0
-        fi
-        LOCAL_TIME=$(TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S')
-        PAYLOAD=$(cat <<EOF
-        {
-          "content": "--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: $LOCAL_TIME (UTC+7)\n--------------------------------------------------"
-        }
+        python3 - << 'EOF'
+        import os, re, glob, json, time, urllib.request
+
+        webhook = os.environ.get("DISCORD_UPSHIFTY")
+        if not webhook:
+            raise SystemExit(0)
+
+        def send_discord(content):
+            data = json.dumps({"content": content}).encode("utf-8")
+            req = urllib.request.Request(
+                webhook,
+                data=data,
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15):
+                    pass
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        main_lines = []
+        sec_lines = []
+
+        for path in glob.glob("all_logs/**/*.txt", recursive=True):
+            fname = os.path.basename(path)
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if fname == "result_main.txt" or line.startswith("[Main]"):
+                        main_lines.append(line)
+                    else:
+                        m = re.match(r"^\[(\d+)\]", line)
+                        idx = int(m.group(1)) if m else 999999
+                        sec_lines.append((idx, line))
+
+        sec_lines.sort(key=lambda x: x[0])
+        ordered = main_lines + [x[1] for x in sec_lines]
+
+        chunk = ""
+        for line in ordered:
+            if len(chunk) + len(line) + 1 > 1900:
+                if chunk:
+                    send_discord(chunk)
+                chunk = line
+            else:
+                chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            send_discord(chunk)
+
+        local_time = os.popen("TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S'").read().strip()
+        done_msg = f"--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: {local_time} (UTC+7)\n--------------------------------------------------"
+        send_discord(done_msg)
         EOF
-        )
-        curl -s -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_UPSHIFTY"
