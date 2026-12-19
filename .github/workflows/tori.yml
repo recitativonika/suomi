@@ -359,20 +359,22 @@ jobs:
       run: |
         python3 - << 'EOF'
         import os, re, glob, json, time, urllib.request, urllib.error
+        from datetime import datetime, timezone, timedelta
 
-        webhook = os.environ.get("TORI_DISCORD_WEBHOOK")
+        webhook = os.environ.get("TORI_DISCORD_WEBHOOK", "").strip()
         if not webhook:
-            raise SystemExit(0)
+            print("Missing TORI_DISCORD_WEBHOOK")
+            raise SystemExit(1)
 
         def send_discord(content):
             data = json.dumps({"content": content}).encode("utf-8")
-            req = urllib.request.Request(
-                webhook,
-                data=data,
-                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
-            )
             for attempt in range(5):
                 try:
+                    req = urllib.request.Request(
+                        webhook,
+                        data=data,
+                        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+                    )
                     with urllib.request.urlopen(req, timeout=15):
                         break
                 except urllib.error.HTTPError as e:
@@ -392,8 +394,10 @@ jobs:
                     elif 500 <= e.code < 600:
                         time.sleep(2.0 * (attempt + 1))
                     else:
+                        print(f"HTTP error: {e.code}")
                         break
-                except Exception:
+                except Exception as e:
+                    print(f"Send error: {type(e).__name__}")
                     time.sleep(2.0)
             time.sleep(1.2)
 
@@ -428,7 +432,7 @@ jobs:
         if chunk:
             send_discord(chunk)
 
-        local_time = os.popen("TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S'").read().strip()
+        local_time = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S")
         done_msg = f"--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: {local_time} (UTC+7)\n--------------------------------------------------"
         send_discord(done_msg)
         EOF
