@@ -2,7 +2,7 @@ name: Tori
 
 on:
   schedule:
-    - cron: '0 3,15 * * *'
+    - cron: '0 4 * * *'
   workflow_dispatch:
 
 jobs:
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix1) }}
     steps:
     - name: Checkout Repository
@@ -160,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix2) }}
     steps:
     - name: Checkout Repository
@@ -223,7 +223,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix3) }}
     steps:
     - name: Checkout Repository
@@ -286,7 +286,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix4) }}
     steps:
     - name: Checkout Repository
@@ -401,4 +401,34 @@ jobs:
         sec_lines = []
 
         for path in glob.glob("all_logs/**/*.txt", recursive=True):
-            fname = os.
+            fname = os.path.basename(path)
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if fname == "result_main.txt" or line.startswith("[Main]"):
+                        main_lines.append(line)
+                    else:
+                        m = re.match(r"^\[(\d+)\]", line)
+                        idx = int(m.group(1)) if m else 999999
+                        sec_lines.append((idx, line))
+
+        sec_lines.sort(key=lambda x: x[0])
+        ordered = main_lines + [x[1] for x in sec_lines]
+
+        chunk = ""
+        for line in ordered:
+            if len(chunk) + len(line) + 1 > 1900:
+                if chunk:
+                    send_discord(chunk)
+                chunk = line
+            else:
+                chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            send_discord(chunk)
+
+        local_time = os.popen("TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S'").read().strip()
+        done_msg = f"--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: {local_time} (UTC+7)\n--------------------------------------------------"
+        send_discord(done_msg)
+        EOF
