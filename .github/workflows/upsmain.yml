@@ -1,0 +1,185 @@
+name: Upshift Main Debug
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-upshift-main-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshift.py upshift.py.gpg
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output upshift.txt upshift.txt.gpg
+        RAW_BYTES=$(wc -c < upshift.txt)
+        RAW_LINES=$(awk 'END{print NR+0}' upshift.txt)
+        HAS_CRLF="no"
+        if grep -q $'\r' upshift.txt; then
+          HAS_CRLF="yes"
+        fi
+        sed -i 's/\r$//' upshift.txt || true
+        sed -i '/^[[:space:]]*$/d' upshift.txt || true
+        CLEAN_LINES=$(awk 'NF{c++} END{print c+0}' upshift.txt)
+        {
+          echo "RAW_BYTES=$RAW_BYTES"
+          echo "RAW_LINES=$RAW_LINES"
+          echo "HAS_CRLF=$HAS_CRLF"
+          echo "CLEAN_LINES=$CLEAN_LINES"
+        } >> "$GITHUB_ENV"
+        echo "upshift.txt raw_bytes=$RAW_BYTES raw_lines=$RAW_LINES has_crlf=$HAS_CRLF clean_lines=$CLEAN_LINES"
+
+    - name: Run Script (Main Debug)
+      env:
+        WEBHOOK_UPSHIFT: ${{ secrets.WEBHOOK_UPSHIFT }}
+        DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
+        JOB_TYPE: main
+        BOT_LABEL: Main VM
+        RESULT_FILE: result_main.txt
+      run: |
+        HAS_WH=$([ -n "$WEBHOOK_UPSHIFT" ] && echo yes || echo no)
+        HAS_DC=$([ -n "$DISCORD_UPSHIFTY" ] && echo yes || echo no)
+        RC=0
+        python3 -u upshift.py > run_main.log 2>&1 || RC=$?
+        RUN_BYTES=$(wc -c < run_main.log)
+        RUN_LINES=$(awk 'END{print NR+0}' run_main.log)
+        if [ -f result_main.txt ]; then
+          RES_EXISTS="yes"
+          RES_BYTES=$(wc -c < result_main.txt)
+          RES_LINES=$(awk 'END{print NR+0}' result_main.txt)
+        else
+          RES_EXISTS="no"
+          RES_BYTES=0
+          RES_LINES=0
+        fi
+        {
+          echo "HAS_WEBHOOK_UPSHIFT=$HAS_WH"
+          echo "HAS_DISCORD_UPSHIFTY=$HAS_DC"
+          echo "EXIT_CODE=$RC"
+          echo "RUN_LOG_BYTES=$RUN_BYTES"
+          echo "RUN_LOG_LINES=$RUN_LINES"
+          echo "RES_EXISTS=$RES_EXISTS"
+          echo "RES_BYTES=$RES_BYTES"
+          echo "RES_LINES=$RES_LINES"
+        } >> "$GITHUB_ENV"
+        echo "has_webhook_upshift=$HAS_WH has_discord_upshifty=$HAS_DC"
+        echo "exit_code=$RC run_log_bytes=$RUN_BYTES run_log_lines=$RUN_LINES"
+        echo "result_main_exists=$RES_EXISTS result_main_bytes=$RES_BYTES result_main_lines=$RES_LINES"
+
+    - name: Send Debug Logs to Discord
+      if: always()
+      env:
+        DISCORD_UPSHIFTY: ${{ secrets.DISCORD_UPSHIFTY }}
+      run: |
+        python3 - << 'EOF'
+        import os, json, time, urllib.request, urllib.error
+        from datetime import datetime, timezone, timedelta
+
+        webhook = os.environ.get("DISCORD_UPSHIFTY", "").strip()
+        if not webhook:
+            print("Missing DISCORD_UPSHIFTY")
+            raise SystemExit(1)
+
+        def send_discord(content):
+            data = json.dumps({"content": content}).encode("utf-8")
+            for attempt in range(5):
+                try:
+                    req = urllib.request.Request(
+                        webhook,
+                        data=data,
+                        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+                    )
+                    with urllib.request.urlopen(req, timeout=15):
+                        break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        wait = 2.0
+                        try:
+                            body = json.loads(e.read().decode("utf-8", errors="ignore"))
+                            wait = float(body.get("retry_after", wait))
+                        except Exception:
+                            header_wait = e.headers.get("Retry-After")
+                            if header_wait:
+                                try:
+                                    wait = float(header_wait)
+                                except Exception:
+                                    pass
+                        time.sleep(max(wait, 1.0) + 0.5)
+                    elif 500 <= e.code < 600:
+                        time.sleep(2.0 * (attempt + 1))
+                    else:
+                        print(f"HTTP error: {e.code}")
+                        break
+                except Exception as e:
+                    print(f"Send error: {type(e).__name__}")
+                    time.sleep(2.0)
+            time.sleep(1.2)
+
+        def chunk_text(text, limit=1800):
+            chunks = []
+            current = ""
+            for raw_line in text.splitlines():
+                line = raw_line.replace("```", "'''")
+                while len(line) > limit:
+                    if current:
+                        chunks.append(current)
+                        current = ""
+                    chunks.append(line[:limit])
+                    line = line[limit:]
+                if not current:
+                    current = line
+                elif len(current) + 1 + len(line) <= limit:
+                    current = f"{current}\n{line}"
+                else:
+                    chunks.append(current)
+                    current = line
+            if current:
+                chunks.append(current)
+            return chunks
+
+        def send_file(label, path):
+            if not os.path.exists(path):
+                send_discord(f"**{label}**: [file not created]")
+                return
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+            if not text.strip():
+                send_discord(f"**{label}**: [empty file]")
+                return
+            if len(text) > 10500:
+                skipped = len(text) - 10500
+                text = text[:1500] + f"\n... [truncated {skipped} chars] ...\n" + text[-9000:]
+            parts = chunk_text(text, 1800)
+            total = len(parts)
+            for idx, part in enumerate(parts, 1):
+                tag = f"**{label}** ({idx}/{total})" if total > 1 else f"**{label}**"
+                send_discord(f"{tag}\n```\n{part}\n```")
+
+        local_time = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S")
+        summary = "\n".join([
+            "--------------------------------------------------",
+            ":mag: **Upshift Main Debug**",
+            f":calendar_spiral: Date/Time: {local_time} (UTC+7)",
+            f"Exit code: {os.environ.get('EXIT_CODE', 'not_run')}",
+            f"Secrets set: WEBHOOK_UPSHIFT={os.environ.get('HAS_WEBHOOK_UPSHIFT', '?')} | DISCORD_UPSHIFTY={os.environ.get('HAS_DISCORD_UPSHIFTY', '?')}",
+            f"upshift.txt: raw_bytes={os.environ.get('RAW_BYTES', '?')} raw_lines={os.environ.get('RAW_LINES', '?')} has_crlf={os.environ.get('HAS_CRLF', '?')} clean_lines={os.environ.get('CLEAN_LINES', '?')}",
+            f"result_main.txt: exists={os.environ.get('RES_EXISTS', '?')} bytes={os.environ.get('RES_BYTES', '?')} lines={os.environ.get('RES_LINES', '?')}",
+            f"run_main.log: bytes={os.environ.get('RUN_LOG_BYTES', '?')} lines={os.environ.get('RUN_LOG_LINES', '?')}",
+            "--------------------------------------------------"
+        ])
+        send_discord(summary)
+        send_file("result_main.txt", "result_main.txt")
+        send_file("run_main.log", "run_main.log")
+        EOF
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f upshift.py upshift.txt result_main.txt run_main.log
