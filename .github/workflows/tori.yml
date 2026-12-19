@@ -64,8 +64,9 @@ jobs:
         SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
       run: |
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
-        sed -i '/^$/d' torisec.txt || true
-        LINES=$(awk 'NF' torisec.txt | wc -l)
+        sed -i 's/\r$//' torisec.txt || true
+        sed -i '/^[[:space:]]*$/d' torisec.txt || true
+        LINES=$(awk 'NF{c++} END{print c+0}' torisec.txt)
         TOTAL_CHUNKS=$(( (LINES + 4) / 5 ))
 
         make_matrix() {
@@ -86,13 +87,17 @@ jobs:
         make_matrix 512 767 matrix3
         make_matrix 768 1023 matrix4
 
+    - name: Cleanup Secrets
+      if: always()
+      run: rm -f torisec.txt
+
   run-tori-secondary-1:
     needs: prepare-secondary
     if: ${{ needs.prepare-secondary.outputs.matrix1 != '{"chunk":[]}' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 15
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix1) }}
     steps:
     - name: Checkout Repository
@@ -108,8 +113,9 @@ jobs:
       run: |
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
-        sed -i '/^$/d' torisec.txt || true
-        TOTAL=$(awk 'NF' torisec.txt | wc -l)
+        sed -i 's/\r$//' torisec.txt || true
+        sed -i '/^[[:space:]]*$/d' torisec.txt || true
+        TOTAL=$(awk 'NF{c++} END{print c+0}' torisec.txt)
         echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
         START=$((CHUNK * 5 + 1))
         END=$((START + 4))
@@ -154,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 15
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix2) }}
     steps:
     - name: Checkout Repository
@@ -170,8 +176,9 @@ jobs:
       run: |
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
-        sed -i '/^$/d' torisec.txt || true
-        TOTAL=$(awk 'NF' torisec.txt | wc -l)
+        sed -i 's/\r$//' torisec.txt || true
+        sed -i '/^[[:space:]]*$/d' torisec.txt || true
+        TOTAL=$(awk 'NF{c++} END{print c+0}' torisec.txt)
         echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
         START=$((CHUNK * 5 + 1))
         END=$((START + 4))
@@ -216,7 +223,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 15
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix3) }}
     steps:
     - name: Checkout Repository
@@ -232,8 +239,9 @@ jobs:
       run: |
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
-        sed -i '/^$/d' torisec.txt || true
-        TOTAL=$(awk 'NF' torisec.txt | wc -l)
+        sed -i 's/\r$//' torisec.txt || true
+        sed -i '/^[[:space:]]*$/d' torisec.txt || true
+        TOTAL=$(awk 'NF{c++} END{print c+0}' torisec.txt)
         echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
         START=$((CHUNK * 5 + 1))
         END=$((START + 4))
@@ -278,7 +286,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 15
       matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix4) }}
     steps:
     - name: Checkout Repository
@@ -294,8 +302,9 @@ jobs:
       run: |
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output tori.py tori.py.gpg
         gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output torisec.txt torisec.txt.gpg
-        sed -i '/^$/d' torisec.txt || true
-        TOTAL=$(awk 'NF' torisec.txt | wc -l)
+        sed -i 's/\r$//' torisec.txt || true
+        sed -i '/^[[:space:]]*$/d' torisec.txt || true
+        TOTAL=$(awk 'NF{c++} END{print c+0}' torisec.txt)
         echo "TOTAL_WALLETS=$TOTAL" >> $GITHUB_ENV
         START=$((CHUNK * 5 + 1))
         END=$((START + 4))
@@ -349,7 +358,7 @@ jobs:
         TORI_DISCORD_WEBHOOK: ${{ secrets.TORI_DISCORD_WEBHOOK }}
       run: |
         python3 - << 'EOF'
-        import os, re, glob, json, time, urllib.request
+        import os, re, glob, json, time, urllib.request, urllib.error
 
         webhook = os.environ.get("TORI_DISCORD_WEBHOOK")
         if not webhook:
@@ -362,45 +371,34 @@ jobs:
                 data=data,
                 headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
             )
-            try:
-                with urllib.request.urlopen(req, timeout=15):
-                    pass
-            except Exception:
-                pass
-            time.sleep(0.5)
+            for attempt in range(5):
+                try:
+                    with urllib.request.urlopen(req, timeout=15):
+                        break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        wait = 2.0
+                        try:
+                            body = json.loads(e.read().decode("utf-8", errors="ignore"))
+                            wait = float(body.get("retry_after", wait))
+                        except Exception:
+                            header_wait = e.headers.get("Retry-After")
+                            if header_wait:
+                                try:
+                                    wait = float(header_wait)
+                                except Exception:
+                                    pass
+                        time.sleep(max(wait, 1.0) + 0.5)
+                    elif 500 <= e.code < 600:
+                        time.sleep(2.0 * (attempt + 1))
+                    else:
+                        break
+                except Exception:
+                    time.sleep(2.0)
+            time.sleep(1.2)
 
         main_lines = []
         sec_lines = []
 
         for path in glob.glob("all_logs/**/*.txt", recursive=True):
-            fname = os.path.basename(path)
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if fname == "result_main.txt" or line.startswith("[Main]"):
-                        main_lines.append(line)
-                    else:
-                        m = re.match(r"^\[(\d+)\]", line)
-                        idx = int(m.group(1)) if m else 999999
-                        sec_lines.append((idx, line))
-
-        sec_lines.sort(key=lambda x: x[0])
-        ordered = main_lines + [x[1] for x in sec_lines]
-
-        chunk = ""
-        for line in ordered:
-            if len(chunk) + len(line) + 1 > 1900:
-                if chunk:
-                    send_discord(chunk)
-                chunk = line
-            else:
-                chunk = f"{chunk}\n{line}" if chunk else line
-        if chunk:
-            send_discord(chunk)
-
-        local_time = os.popen("TZ='Asia/Jakarta' date +'%Y-%m-%d %H:%M:%S'").read().strip()
-        done_msg = f"--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: {local_time} (UTC+7)\n--------------------------------------------------"
-        send_discord(done_msg)
-        EOF
+            fname = os.
