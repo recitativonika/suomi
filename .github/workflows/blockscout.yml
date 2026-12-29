@@ -1,0 +1,462 @@
+name: Blockscout
+
+on:
+  schedule:
+    - cron: '0 0,8,16 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-blockscout-main:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.py blockscout.py.gpg > /dev/null 2>&1
+        if [ -f blockscout.txt.gpg ]; then
+          gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.txt blockscout.txt.gpg > /dev/null 2>&1
+        fi
+
+    - name: Run Script (Main)
+      env:
+        JOB_TYPE: main
+        BOT_LABEL: Main VM
+        RESULT_FILE: result_main.txt
+      run: |
+        if [ ! -f blockscout.txt ]; then
+          exit 0
+        fi
+        for i in 1 2 3; do
+          python3 blockscout.py > /dev/null 2>&1 && break
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+
+    - name: Upload Main Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-main
+        path: result_main.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f blockscout.py blockscout.txt result_main.txt
+
+  prepare-secondary:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix1: ${{ steps.set-matrix.outputs.matrix1 }}
+      matrix2: ${{ steps.set-matrix.outputs.matrix2 }}
+      matrix3: ${{ steps.set-matrix.outputs.matrix3 }}
+      matrix4: ${{ steps.set-matrix.outputs.matrix4 }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Decrypt & Generate Matrix Chunks
+      id: set-matrix
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+      run: |
+        if [ ! -f blockscoutsec.txt.gpg ]; then
+          echo 'matrix1={"chunk":[]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix2={"chunk":[]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix3={"chunk":[]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix4={"chunk":[]}' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscoutsec.txt blockscoutsec.txt.gpg > /dev/null 2>&1
+        tr -d '\r' < blockscoutsec.txt | sed '1s/^\xEF\xBB\xBF//' | awk 'NF && $0 !~ /^[[:space:]]*(#|\/\/)/' > clean_sec.txt
+        LINES=$(wc -l < clean_sec.txt)
+        rm -f blockscoutsec.txt clean_sec.txt
+        TOTAL_CHUNKS=$(( (LINES + 4) / 5 ))
+
+        make_matrix() {
+          local start=$1
+          local end=$2
+          local name=$3
+          if [ "$TOTAL_CHUNKS" -gt "$start" ]; then
+            local max=$(( TOTAL_CHUNKS - 1 < end ? TOTAL_CHUNKS - 1 : end ))
+            local chunks=$(seq -s, "$start" "$max")
+            echo "$name={\"chunk\":[$chunks]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "$name={\"chunk\":[]}" >> "$GITHUB_OUTPUT"
+          fi
+        }
+
+        make_matrix 0 255 matrix1
+        make_matrix 256 511 matrix2
+        make_matrix 512 767 matrix3
+        make_matrix 768 1023 matrix4
+
+    - name: Cleanup Secrets
+      if: always()
+      run: rm -f blockscoutsec.txt clean_sec.txt
+
+  run-blockscout-secondary-1:
+    needs: prepare-secondary
+    if: ${{ needs.prepare-secondary.outputs.matrix1 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix1) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.py blockscout.py.gpg > /dev/null 2>&1
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscoutsec.txt blockscoutsec.txt.gpg > /dev/null 2>&1
+        tr -d '\r' < blockscoutsec.txt | sed '1s/^\xEF\xBB\xBF//' | awk 'NF && $0 !~ /^[[:space:]]*(#|\/\/)/' > clean_sec.txt
+        TOTAL=$(wc -l < clean_sec.txt)
+        echo "TOTAL_WALLETS=$TOTAL" >> "$GITHUB_ENV"
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" clean_sec.txt > blockscout.txt
+        echo "START_INDEX=$START" >> "$GITHUB_ENV"
+        rm -f blockscoutsec.txt clean_sec.txt
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 blockscout.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f blockscout.py blockscout.txt blockscoutsec.txt clean_sec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  run-blockscout-secondary-2:
+    needs: [prepare-secondary, run-blockscout-secondary-1]
+    if: ${{ always() && !cancelled() && needs.prepare-secondary.outputs.matrix2 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix2) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.py blockscout.py.gpg > /dev/null 2>&1
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscoutsec.txt blockscoutsec.txt.gpg > /dev/null 2>&1
+        tr -d '\r' < blockscoutsec.txt | sed '1s/^\xEF\xBB\xBF//' | awk 'NF && $0 !~ /^[[:space:]]*(#|\/\/)/' > clean_sec.txt
+        TOTAL=$(wc -l < clean_sec.txt)
+        echo "TOTAL_WALLETS=$TOTAL" >> "$GITHUB_ENV"
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" clean_sec.txt > blockscout.txt
+        echo "START_INDEX=$START" >> "$GITHUB_ENV"
+        rm -f blockscoutsec.txt clean_sec.txt
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 blockscout.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f blockscout.py blockscout.txt blockscoutsec.txt clean_sec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  run-blockscout-secondary-3:
+    needs: [prepare-secondary, run-blockscout-secondary-2]
+    if: ${{ always() && !cancelled() && needs.prepare-secondary.outputs.matrix3 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix3) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.py blockscout.py.gpg > /dev/null 2>&1
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscoutsec.txt blockscoutsec.txt.gpg > /dev/null 2>&1
+        tr -d '\r' < blockscoutsec.txt | sed '1s/^\xEF\xBB\xBF//' | awk 'NF && $0 !~ /^[[:space:]]*(#|\/\/)/' > clean_sec.txt
+        TOTAL=$(wc -l < clean_sec.txt)
+        echo "TOTAL_WALLETS=$TOTAL" >> "$GITHUB_ENV"
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" clean_sec.txt > blockscout.txt
+        echo "START_INDEX=$START" >> "$GITHUB_ENV"
+        rm -f blockscoutsec.txt clean_sec.txt
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 blockscout.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f blockscout.py blockscout.txt blockscoutsec.txt clean_sec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  run-blockscout-secondary-4:
+    needs: [prepare-secondary, run-blockscout-secondary-3]
+    if: ${{ always() && !cancelled() && needs.prepare-secondary.outputs.matrix4 != '{"chunk":[]}' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.prepare-secondary.outputs.matrix4) }}
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: pip install -q requests
+
+    - name: Decrypt Files & Extract 5 Wallets
+      env:
+        SCRIPT_PASSPHRASE: ${{ secrets.SCRIPT_PASSPHRASE }}
+        CHUNK: ${{ matrix.chunk }}
+      run: |
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscout.py blockscout.py.gpg > /dev/null 2>&1
+        gpg --quiet --batch --yes --decrypt --passphrase="$SCRIPT_PASSPHRASE" --output blockscoutsec.txt blockscoutsec.txt.gpg > /dev/null 2>&1
+        tr -d '\r' < blockscoutsec.txt | sed '1s/^\xEF\xBB\xBF//' | awk 'NF && $0 !~ /^[[:space:]]*(#|\/\/)/' > clean_sec.txt
+        TOTAL=$(wc -l < clean_sec.txt)
+        echo "TOTAL_WALLETS=$TOTAL" >> "$GITHUB_ENV"
+        START=$((CHUNK * 5 + 1))
+        END=$((START + 4))
+        sed -n "${START},${END}p" clean_sec.txt > blockscout.txt
+        echo "START_INDEX=$START" >> "$GITHUB_ENV"
+        rm -f blockscoutsec.txt clean_sec.txt
+
+    - name: Run Script (Secondary Chunk ${{ matrix.chunk }})
+      env:
+        JOB_TYPE: secondary
+        BOT_LABEL: Secondary VM
+        RESULT_FILE: result_chunk_${{ matrix.chunk }}.txt
+      run: |
+        SUCCESS=0
+        for i in 1 2 3; do
+          if python3 blockscout.py > /dev/null 2>&1; then
+            SUCCESS=1
+            break
+          fi
+          if [ "$i" -lt 3 ]; then
+            sleep 10
+          fi
+        done
+        if [ "$SUCCESS" -eq 0 ]; then
+          exit 0
+        fi
+
+    - name: Upload Chunk Log
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: log-chunk-${{ matrix.chunk }}
+        path: result_chunk_${{ matrix.chunk }}.txt
+        if-no-files-found: ignore
+
+    - name: Cleanup Secrets and Logs
+      if: always()
+      run: rm -f blockscout.py blockscout.txt blockscoutsec.txt clean_sec.txt result_chunk_${{ matrix.chunk }}.txt
+
+  notify-completion:
+    needs: [run-blockscout-main, run-blockscout-secondary-1, run-blockscout-secondary-2, run-blockscout-secondary-3, run-blockscout-secondary-4]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download All Logs
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        path: all_logs
+
+    - name: Sort and Send Logs to Discord
+      env:
+        BLOCKSCOUT_WEBHOOK: ${{ secrets.BLOCKSCOUT_WEBHOOK }}
+      run: |
+        python3 - << 'EOF'
+        import os, re, glob, json, time, urllib.request, urllib.error
+        from datetime import datetime, timedelta, timezone
+
+        webhook = os.environ.get("BLOCKSCOUT_WEBHOOK", "").strip()
+        if not webhook:
+            raise SystemExit(0)
+
+        def send_discord(content):
+            data = json.dumps({"content": content}).encode("utf-8")
+            for attempt in range(5):
+                req = urllib.request.Request(
+                    webhook,
+                    data=data,
+                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15):
+                        return
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        wait = 2.0
+                        try:
+                            body = json.loads(e.read().decode("utf-8", errors="ignore"))
+                            wait = float(body.get("retry_after", wait))
+                        except Exception:
+                            header_wait = e.headers.get("Retry-After")
+                            if header_wait:
+                                try:
+                                    wait = float(header_wait)
+                                except ValueError:
+                                    pass
+                        time.sleep(max(wait, 1.0) + 0.5)
+                    elif 500 <= e.code < 600:
+                        time.sleep(2.0 * (attempt + 1))
+                    else:
+                        return
+                except Exception:
+                    time.sleep(2.0 * (attempt + 1))
+
+        main_lines = []
+        sec_lines = []
+
+        for path in glob.glob("all_logs/**/*.txt", recursive=True):
+            fname = os.path.basename(path)
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if fname == "result_main.txt" or line.lower().startswith("[main]"):
+                        main_lines.append(line)
+                    else:
+                        m = re.match(r"^\[(\d+)(?:/\d+)?\]", line)
+                        idx = int(m.group(1)) if m else 999999
+                        sec_lines.append((idx, line))
+
+        sec_lines.sort(key=lambda x: x[0])
+        ordered = main_lines + [x[1] for x in sec_lines]
+
+        chunk = ""
+        for line in ordered:
+            while len(line) > 1900:
+                if chunk:
+                    send_discord(chunk)
+                    chunk = ""
+                    time.sleep(0.5)
+                send_discord(line[:1900])
+                line = line[1900:]
+                time.sleep(0.5)
+            if len(chunk) + len(line) + 1 > 1900:
+                if chunk:
+                    send_discord(chunk)
+                    time.sleep(0.5)
+                chunk = line
+            else:
+                chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            send_discord(chunk)
+            time.sleep(0.5)
+
+        local_time = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S")
+        done_msg = f"--------------------------------------------------\n:white_check_mark: **Done Process [All VMs Completed]**\n:calendar_spiral: Date/Time: {local_time} (UTC+7)\n--------------------------------------------------"
+        send_discord(done_msg)
+        EOF
+
+    - name: Cleanup Logs
+      if: always()
+      run: rm -rf all_logs
